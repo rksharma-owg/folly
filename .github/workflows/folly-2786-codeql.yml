@@ -1,0 +1,81 @@
+name: Folly 2786 CodeQL
+
+on:
+  push:
+    branches:
+      - ci/folly-2786-codeql
+
+env:
+  FOLLY_SOURCE_SHA: 9e72bc3707cca108e76664bd63ee66c899b188f1
+  FOLLY_BASE_SHA: 395aab83fdaf606c3ac1bb789bf66bdf426e3c9d
+  FOLLY_MERGE_TREE: 0c314f11a09d1c1232ffb534230219af07fdcaaf
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: ${{ matrix.revision }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [baseline, source, merge]
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        ref: ${{ env.FOLLY_SOURCE_SHA }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Verify source and target revisions
+      shell: bash
+      env:
+        VALIDATION_REVISION: ${{ matrix.revision }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$FOLLY_SOURCE_SHA"
+        echo "Source: $(git rev-parse HEAD)"
+        git fetch --no-tags https://github.com/meta/folly.git "$FOLLY_BASE_SHA"
+        test "$(git rev-parse FETCH_HEAD)" = "$FOLLY_BASE_SHA"
+        echo "Upstream base: $(git rev-parse FETCH_HEAD)"
+        if [ "$VALIDATION_REVISION" = merge ]; then
+          git checkout --detach "$FOLLY_BASE_SHA"
+          git -c user.name='Folly CI' -c user.email='ci@example.invalid' merge --no-ff --no-edit "$FOLLY_SOURCE_SHA"
+          test "$(git rev-parse HEAD^1)" = "$FOLLY_BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$FOLLY_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$FOLLY_MERGE_TREE"
+        elif [ "$VALIDATION_REVISION" = baseline ]; then
+          git checkout --detach "$FOLLY_BASE_SHA"
+          test "$(git rev-parse HEAD)" = "$FOLLY_BASE_SHA"
+        fi
+        echo "Tested commit: $(git rev-parse HEAD)"
+        echo "Tested tree: $(git rev-parse 'HEAD^{tree}')"
+        cmake --version
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+      with:
+        languages: c-cpp
+        build-mode: none
+        tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.7/codeql-bundle-cpp-linux64.tar.zst
+
+    - name: Analyze C and C++
+      uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+      with:
+        upload: never
+        output: ${{ runner.temp }}/folly-2786-sarif
+
+    - name: Verify scan output
+      shell: bash
+      run: |
+        jq -es '
+          [.[].runs[]] as $runs |
+          if ($runs | length) == 0 then error("No analysis runs") else
+          [$runs[].results[]?] as $results |
+          {
+            sarif_runs: ($runs | length),
+            total_results: ($results | length),
+            at_fork_test_results: ([$results[] | select(any(.locations[]?; (.physicalLocation.artifactLocation.uri // "") | endswith("folly/system/test/AtForkTest.cpp")))] | length)
+          } end
+        ' "$RUNNER_TEMP"/folly-2786-sarif/*.sarif
