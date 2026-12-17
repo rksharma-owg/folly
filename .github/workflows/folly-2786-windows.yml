@@ -1,0 +1,118 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+name: Folly 2786 windows
+
+on:
+  push:
+    branches:
+      - ci/folly-2786-preflight
+
+env:
+  FOLLY_SOURCE_SHA: 9e72bc3707cca108e76664bd63ee66c899b188f1
+  FOLLY_BASE_SHA: 395aab83fdaf606c3ac1bb789bf66bdf426e3c9d
+  FOLLY_MERGE_TREE: 0c314f11a09d1c1232ffb534230219af07fdcaaf
+
+permissions:
+  contents: read  #  to fetch code (actions/checkout)
+  actions: read  #  to query GitHub Actions cache usage
+
+jobs:
+  build:
+    name: ${{ matrix.revision }}
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [source, merge]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      SCCACHE_GHA_ENABLED: "on"
+    steps:
+
+    # folly and the dependencies it fetches carry paths past MAX_PATH, and
+    # symlinks and checked-in fixtures that CRLF translation would corrupt.
+    - name: Fix Git config
+      run: >
+        git config --system core.longpaths true &&
+        git config --system core.autocrlf false &&
+        git config --system core.symlinks true
+      shell: cmd
+
+    - uses: actions/checkout@v6
+      with:
+        ref: ${{ env.FOLLY_SOURCE_SHA }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Verify source and target revisions
+      shell: bash
+      env:
+        VALIDATION_REVISION: ${{ matrix.revision }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$FOLLY_SOURCE_SHA"
+        echo "Source: $(git rev-parse HEAD)"
+        git fetch --no-tags https://github.com/meta/folly.git "$FOLLY_BASE_SHA"
+        test "$(git rev-parse FETCH_HEAD)" = "$FOLLY_BASE_SHA"
+        echo "Upstream base: $(git rev-parse FETCH_HEAD)"
+        if [ "$VALIDATION_REVISION" = merge ]; then
+          git checkout --detach "$FOLLY_BASE_SHA"
+          git -c user.name='Folly CI' -c user.email='ci@example.invalid' merge --no-ff --no-edit "$FOLLY_SOURCE_SHA"
+          test "$(git rev-parse HEAD^1)" = "$FOLLY_BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$FOLLY_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$FOLLY_MERGE_TREE"
+        fi
+        echo "Tested commit: $(git rev-parse HEAD)"
+        echo "Tested tree: $(git rev-parse 'HEAD^{tree}')"
+        cmake --version
+
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@v0.0.10
+      with:
+        version: "v0.14.0"
+
+    # The image ships Boost, which is worth more than fetching and building it.
+    - name: Export boost environment
+      run: "echo BOOST_ROOT=%BOOST_ROOT_1_83_0% >> %GITHUB_ENV%"
+      shell: cmd
+
+    # Only the developer environment puts nmake and ninja on PATH, and folly
+    # needs nmake to drive OpenSSL's own build when the image has no OpenSSL.
+    # OpenSSL is optional; FOLLY_BUILD_OPENSSL asks for that build, so the TLS
+    # libraries are tested too.
+    - uses: ilammy/msvc-dev-cmd@v1
+
+    # Whatever the runner already has is used; the rest is fetched or built by
+    # the CMake build itself, so there is no dependency install step. Ninja
+    # keeps this single-config like the other platforms, and unlike the Visual
+    # Studio generator it honours the compiler launcher that sccache needs.
+    #
+    # RelWithDebInfo defaults to /Zi, whose shared .pdb breaks under sccache
+    # (C1041 despite /FS). Embedded (/Z7) keeps debug info in each object.
+    # CMP0141 enables the setting; folly's cmake_minimum_required predates it.
+    - name: Configure
+      run: >
+        cmake -B build -G Ninja
+        -DFOLLY_BUILD_OPENSSL=ON
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        -DBUILD_TESTS=ON
+        -DCMAKE_C_COMPILER_LAUNCHER=sccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
+        -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+
+    # A bare -j leaves it to Ninja, which runs cores + 2 jobs. On this 4-vCPU,
+    # 16 GB runner that is 6 MSVC processes, some taking 1-2 GB on folly's
+    # template-heavy files, and a cold cache can exhaust memory and lose the
+    # runner.
+    - name: Build
+      run: cmake --build build -j 4
+
+    - name: Test
+      run: ctest --test-dir build --output-on-failure
+
+    - name: Show sccache stats
+      if: always()
+      run: sccache --show-stats
