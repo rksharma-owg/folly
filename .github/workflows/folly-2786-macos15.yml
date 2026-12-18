@@ -1,0 +1,96 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+name: Folly 2786 macOS 15 ARM64
+
+on:
+  push:
+    branches:
+      - ci/folly-2786-macos15-266c78334
+
+env:
+  FOLLY_SOURCE_SHA: 9e72bc3707cca108e76664bd63ee66c899b188f1
+  FOLLY_BASE_SHA: 266c783346c39203445eaa972e4444de879c9b53
+  FOLLY_MERGE_TREE: 50757158cac08fb7d76e5ac803beb0bbd857c2f2
+
+permissions:
+  contents: read  #  to fetch code (actions/checkout)
+  actions: read  #  to query GitHub Actions cache usage
+
+jobs:
+  build:
+    name: ${{ matrix.runner }} / ${{ matrix.revision }}
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [source, merge]
+        runner: [macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      SCCACHE_GHA_ENABLED: "on"
+    steps:
+
+    - uses: actions/checkout@v6
+      with:
+        ref: ${{ env.FOLLY_SOURCE_SHA }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Verify source and target revisions
+      shell: bash
+      env:
+        VALIDATION_REVISION: ${{ matrix.revision }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$FOLLY_SOURCE_SHA"
+        echo "Source: $(git rev-parse HEAD)"
+        git fetch --no-tags https://github.com/meta/folly.git "$FOLLY_BASE_SHA"
+        test "$(git rev-parse FETCH_HEAD)" = "$FOLLY_BASE_SHA"
+        echo "Upstream base: $(git rev-parse FETCH_HEAD)"
+        if [ "$VALIDATION_REVISION" = merge ]; then
+          git checkout --detach "$FOLLY_BASE_SHA"
+          git -c user.name='Folly CI' -c user.email='ci@example.invalid' merge --no-ff --no-edit "$FOLLY_SOURCE_SHA"
+          test "$(git rev-parse HEAD^1)" = "$FOLLY_BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$FOLLY_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$FOLLY_MERGE_TREE"
+        fi
+        echo "Tested commit: $(git rev-parse HEAD)"
+        echo "Tested tree: $(git rev-parse 'HEAD^{tree}')"
+        test "$RUNNER_ARCH" = ARM64
+        test "$(uname -m)" = arm64
+        echo "Runner architecture: $RUNNER_ARCH / $(uname -m)"
+        sw_vers
+        xcodebuild -version
+        cmake --version
+
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@v0.0.10
+      with:
+        version: "v0.14.0"
+
+    # Whatever the runner already has is used; the rest is fetched or built by
+    # the CMake build itself, so there is no dependency install step. OpenSSL
+    # and Boost are optional; FOLLY_BUILD_OPENSSL and FOLLY_FETCH_BOOST get
+    # them if the runner lacks them, so the libraries that need them are
+    # tested too.
+    - name: Configure
+      run: >
+        cmake -B build
+        -DFOLLY_BUILD_OPENSSL=ON
+        -DFOLLY_FETCH_BOOST=ON
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        -DBUILD_TESTS=ON
+        -DCMAKE_C_COMPILER_LAUNCHER=sccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+    - name: Build
+      run: cmake --build build -j
+
+    - name: Test
+      run: ctest --test-dir build --output-on-failure
+
+    - name: Show sccache stats
+      if: always()
+      run: sccache --show-stats
